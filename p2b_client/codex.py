@@ -25,7 +25,7 @@ def _short(args):
     """Tool arguments for display only: the command or path, not file contents."""
     if not isinstance(args, dict):
         return None
-    for key in ("command", "path", "target_file", "query", "pattern"):
+    for key in ("command", "file_path", "path", "target_file", "query", "pattern"):
         if args.get(key):
             return str(args[key])[:300]
     return None

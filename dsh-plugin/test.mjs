@@ -93,3 +93,26 @@ test('attachments: pictures inline, other files uploaded for a receipt; a permis
   assert.equal(seen[0].args.line, '/permission read-only')
   assert.equal((await permission({ session: request.sessionId, preset: 'x; /model y' }, gateway, {})).ok, false)
 })
+
+test('workspace files, directory listings, binary base64 reads and turn change summaries/diffs', async () => {
+  const seen = []
+  const gateway = {
+    invoke: async (r) => {
+      seen.push(r)
+      if (r.method === 'readBytes') return { absolutePath: '/w/a.png', bytes: 3, eof: true, data: new Uint8Array([1, 2, 3]) }
+      return { text: 'hi', lines: 1, eof: true }
+    },
+  }
+  const wc = {
+    summary: (s, seq) => (s === S && seq === 10 ? { turn: 1, cwd: '/w', files: [{ path: 'a.py', display: 'a.py', added: 2, deleted: 1 }], total: 1, added: 2, deleted: 1 } : undefined),
+    diff: async (s, seq, i) => (s === S && seq === 10 && i === 0 ? { kind: 'text', path: 'a.py', display: 'a.py', hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, lines: ['-x', '+y', '+z'] }] } : undefined),
+  }
+  assert.equal((await run({ method: 'workspaceFiles.read', args: { workspaceFileScopeId: S, path: 'a.py', range: { offset: 1, limit: 50 } } }, gateway, {})).ok, true)
+  assert.equal((await run({ method: 'workspaceFiles.list', args: { workspaceFileScopeId: S, path: '' } }, gateway, {})).ok, true)
+  const bin = await run({ method: 'p2bot.file', args: { session: S, path: 'a.png' } }, gateway, {})
+  assert.deepEqual(bin, { ok: true, value: { path: '/w/a.png', bytes: 3, eof: true, data: Buffer.from([1, 2, 3]).toString('base64') } })
+  const sums = await run({ method: 'p2bot.changes', args: { session: S, seqs: [10, 20] } }, gateway, {}, undefined, wc)
+  assert.deepEqual(sums.value, { 10: { turn: 1, files: [{ path: 'a.py', display: 'a.py', added: 2, deleted: 1 }], total: 1, added: 2, deleted: 1 } })
+  const d = await run({ method: 'p2bot.changes', args: { session: S, seq: 10, index: 0 } }, gateway, {}, undefined, wc)
+  assert.equal(d.value.hunks[0].lines.length, 3)
+})

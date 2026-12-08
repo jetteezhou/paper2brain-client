@@ -17,6 +17,7 @@ export const ALLOW = new Set([
   // the desktop's navigation (workspaces group the sessions; archiving is its delete) and its background jobs
   'p2bot.workspaces', 'p2bot.jobs', 'workspace.rename', 'workspace.pinSession', 'workspace.unpinSession',
   'workspace.archiveSession', 'workspace.unarchiveSession', 'job.kill', 'workspace.create', 'workspace.delete', 'workspace.insertBefore',
+  'workspaceFiles.read', 'workspaceFiles.list', 'p2bot.file', 'p2bot.changes',
 ])
 
 function settings() {
@@ -140,17 +141,39 @@ export async function permission({ session, preset } = {}, gateway, peer, signal
   return { ok: true, value: value?.result ?? null }
 }
 
+/** A binary file from this session's workspace (an image, a PDF, a download): workspaceFiles.readBytes returns a Uint8Array,
+ * which JSON.stringify would turn into {"0":…}; here it goes out as base64. */
+export async function file({ session, path: target, offset, length } = {}, gateway, peer, signal) {
+  if (!SESSION.test(session || '') || !target) return { ok: false, error: 'bad session or path' }
+  const options = length ? { range: { offset: offset || 0, length } } : {}
+  const got = await gateway.invoke({ namespace: 'workspaceFiles', method: 'readBytes', args: { workspaceFileScopeId: session, path: target, options }, signal, peer })
+  return { ok: true, value: { path: got.absolutePath, bytes: got.bytes ?? got.data.byteLength, eof: got.eof, data: Buffer.from(got.data).toString('base64') } }
+}
+
+/** The files each turn changed (from the host's workspaceChanges service, while the session is in memory), or one file's diff. */
+export async function changes({ session, seqs, seq, index } = {}, _gateway, _peer, signal, wc) {
+  if (!SESSION.test(session || '')) return { ok: false, error: 'bad session' }
+  if (index !== undefined) return { ok: true, value: (await wc?.diff?.(session, seq, index, signal)) ?? null }
+  const out = {}
+  for (const s of seqs || []) {
+    const sum = wc?.summary?.(session, s)
+    if (sum) out[s] = { turn: sum.turn, files: sum.files, total: sum.total, added: sum.added, deleted: sum.deleted }
+  }
+  return { ok: true, value: out }
+}
+
 const LOCAL = {
   'p2bot.pending': pending, 'p2bot.answer': answer, 'p2bot.workspaces': workspaces, 'p2bot.jobs': jobs,
   'p2bot.prompt': promptWith, 'p2bot.permissions': permissions, 'p2bot.permission': permission,
+  'p2bot.file': file, 'p2bot.changes': changes,
 }
 
-export async function run(call, gateway, peer, signal) {
+export async function run(call, gateway, peer, signal, wc) {
   if (!ALLOW.has(call.method)) return { ok: false, error: `not allowed: ${call.method}` }
   if (call.method === 'p2bot.token') return writeToken(call.args)
   if (LOCAL[call.method]) {
     try {
-      return await LOCAL[call.method](call.args, gateway, peer, signal)
+      return await LOCAL[call.method](call.args, gateway, peer, signal, wc)
     } catch (e) {
       return { ok: false, error: String(e?.message || e).slice(0, 500), code: e?.code }
     }
@@ -185,7 +208,7 @@ export function apply(ctx) {
         try {
           const { calls = [] } = await post('/api/runner/dsh/poll', { wait: 25, host: os.hostname().split('.')[0] })
           for (const call of calls) {
-            run(call, gateway, peer(), stop.signal).then((r) => post('/api/runner/dsh/reply', { id: call.id, ...r })).catch(() => {})
+            run(call, gateway, peer(), stop.signal, ctx.get?.('workspaceChanges')).then((r) => post('/api/runner/dsh/reply', { id: call.id, ...r })).catch(() => {})
           }
         } catch (e) {
           if (stop.signal.aborted) break
