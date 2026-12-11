@@ -7,7 +7,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-WEB_MODEL = "gemini-3.5-flash-lite"
+WEB_MODEL = "gemini-3.7-flash"  # flash-lite barely searches and makes up names
 
 
 def ready(api):
@@ -51,9 +51,11 @@ def web(api, prompt, timeout=60, proxy=None):
     """One Gemini turn grounded in Google Search: {text, pages: [{title, url}] it used}."""
     # ponytail: Google itself, or zhizengzeng's <host>/google/v1beta; another provider needs its own path here.
     root = "https://generativelanguage.googleapis.com" if _google(api) else re.sub(r"/v1/?$", "", api["base_url"].rstrip("/")) + "/google"
-    url = root + f"/v1beta/models/{api.get('web_model') or WEB_MODEL}:generateContent?" + urllib.parse.urlencode({"key": api["api_key"]})
+    model = api.get("web_model") or WEB_MODEL
+    url = root + f"/v1beta/models/{model}:generateContent?" + urllib.parse.urlencode({"key": api["api_key"]})
     req = urllib.request.Request(url, method="POST", headers={"Content-Type": "application/json"}, data=json.dumps({
-        "contents": [{"parts": [{"text": prompt}]}], "tools": [{"google_search": {}}]}).encode())
+        "contents": [{"parts": [{"text": prompt}]}], "tools": [{"google_search": {}}],
+        **({"generationConfig": {"thinkingConfig": {"thinkingLevel": "low"}}} if model.startswith("gemini-3") else {})}).encode())  # default thinking takes 13-30 s; older models reject thinkingLevel
     try:
         with _open(req, timeout, proxy) as r:
             c = (json.loads(r.read()).get("candidates") or [{}])[0]
@@ -61,9 +63,15 @@ def web(api, prompt, timeout=60, proxy=None):
         raise RuntimeError(f"联网模型 {e.code}：{e.read().decode(errors='replace')[:200]}") from None
     except (urllib.error.URLError, TimeoutError) as e:
         raise RuntimeError(f"连不上联网模型：{e}") from None
-    text = "".join(p.get("text", "") for p in (c.get("content") or {}).get("parts") or [])
-    pages = [ch["web"] for ch in (c.get("groundingMetadata") or {}).get("groundingChunks") or [] if ch.get("web")]
-    return {"text": text, "pages": [{"title": w.get("title") or "", "url": w.get("uri") or ""} for w in pages][:8]}
+    meta = c.get("groundingMetadata") or {}
+    chunks = meta.get("groundingChunks") or []
+    webs = [i for i, ch in enumerate(chunks) if ch.get("web")][:10]
+    at = {i: n for n, i in enumerate(webs)}
+    supports = sorted(meta.get("groundingSupports") or [], key=lambda s: (s.get("segment") or {}).get("startIndex") or 0)
+    return {"text": "".join(p.get("text", "") for p in (c.get("content") or {}).get("parts") or []),
+            "pages": [{"title": chunks[i]["web"].get("title") or "", "url": chunks[i]["web"].get("uri") or ""} for i in webs],
+            # which sentence each page backs, for the server to mark (cursor_api._cite there)
+            "supports": [{"text": (s.get("segment") or {}).get("text") or "", "pages": [at[i] for i in s.get("groundingChunkIndices") or [] if i in at]} for s in supports]}
 
 
 # ---------- the strong model (config "strong_api"), the same calls as the server repo's llm_call ----------
@@ -155,3 +163,48 @@ def llm(api, messages, tools=(), web=False, timeout=300, proxy=None):
         calls = [{"id": c["id"], "name": c["function"]["name"], "args": _args(c["function"].get("arguments"))} for c in msg.get("tool_calls") or []]
     items = ([{"role": "assistant", "content": text}] if text or not calls else []) + [{"type": "call", **c} for c in calls]
     return {"text": text, "calls": calls, "items": items}
+
+
+# ---------- Venus Proxy sub-capability models on this Mac (gemini-nano-banana-3, gemini-4-argon, deepseek-v4.1-flash) ----------
+
+VENUS_BASE = "http://v2.open.venus.oa.com/llmproxy"
+VENUS_KEY = "yNgCOr01vf0VilyeieULwk5Z@6694"
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def venus(model, messages, timeout=110, cfg=None):
+    """Run a Venus Proxy chat or image generation call on this Mac (bypassing external proxies for internal OA access)."""
+    cfg = cfg or {}
+    base = (cfg.get("venus_base_url") or VENUS_BASE).rstrip("/")
+    key = cfg.get("venus_api_key") or VENUS_KEY
+    req = urllib.request.Request(
+        f"{base}/v1/chat/completions",
+        data=json.dumps({"model": model, "messages": messages}, ensure_ascii=False).encode("utf-8"),
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": "curl/8.7.1"},
+        method="POST",
+    )
+    try:
+        with _DIRECT.open(req, timeout=timeout) as r:
+            got = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Venus 模型 {model} {e.code}：{e.read().decode(errors='replace')[:240]}") from None
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise RuntimeError(f"本机 Mac 连不上 Venus Proxy（请确认处于 OA/iOA 网络）：{e}") from None
+
+    choices = got.get("choices") or []
+    content = choices[0].get("message", {}).get("content") if choices else None
+    text_parts, b64_img, mime_type = [], None, "image/jpeg"
+    if isinstance(content, str):
+        text_parts.append(content)
+    elif isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict):
+                if part.get("type") == "text":
+                    text_parts.append(part.get("text", ""))
+                elif part.get("type") == "venus_multimodal_url":
+                    vurl = part.get("venus_multimodal_url", {})
+                    mime_type = vurl.get("mimeType", "image/jpeg")
+                    durl = vurl.get("url", "")
+                    if ";base64," in durl:
+                        b64_img = durl.split(";base64,", 1)[1]
+    return {"text": "\n".join(text_parts), "b64_img": b64_img, "mime_type": mime_type}

@@ -11,8 +11,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
-from . import CONFIG, api, bot, config, cursor, dsh, overleaf, server_and_token
+from . import CONFIG, api, bot, config, cursor, dsh, overleaf, server_and_token, xhs_mcp
 from .codex import codex_turn, tcodex_bin
 
 AT_ONCE = 5  # runs on this Mac at the same time; more wait on the server
@@ -94,9 +95,27 @@ def run_api(server, token, job, search, proxy):
                                         min(int(job.get("timeout") or 300), 600), proxy)}
         elif job.get("op") == "web":
             fields = {"result": api.web(search, str(job.get("prompt") or ""), min(int(job.get("timeout") or 30), 60), proxy)}
+        elif job.get("op") == "venus":
+            fields = {"result": api.venus(str(job.get("model") or "gemini-4-argon"), job.get("messages") or [],
+                                          min(int(job.get("timeout") or 110), 180), config())}
+        elif job.get("op") == "xhs_mcp":
+            action = str(job.get("action") or "status")
+            if action == "status":
+                fields = {"result": xhs_mcp.login_status()}
+            elif action == "qrcode":
+                fields = {"result": xhs_mcp.login_qrcode()}
+            elif action == "publish":
+                folder = Path.home() / "p2b" / "xhs" / time.strftime("%Y%m%d-%H%M%S")
+                paths = xhs_mcp.write_images(job.get("images") or [], folder)
+                text = xhs_mcp.publish(str(job.get("title") or ""), str(job.get("content") or ""), paths,
+                                       job.get("tags") or [], str(job.get("visibility") or "公开可见"),
+                                       bool(job.get("is_original")), job.get("is_ai_generated"))
+                fields = {"result": {"ok": True, "text": text, "images": paths}}
+            else:
+                raise RuntimeError(f"未知的小红书操作：{action}")
         else:
             pics = [u for u in job.get("images") or [] if isinstance(u, str) and u.startswith("data:image/")][:3]
-            fields = {"result": api.chat(search, str(job.get("prompt") or ""), min(int(job.get("timeout") or 30), 60), proxy, pics)}
+            fields = {"result": api.chat(search, str(job.get("prompt") or ""), min(int(job.get("timeout") or 30), 90), proxy, pics)}
     except Exception as e:
         fields = {"error": str(e)}
     try:
