@@ -99,7 +99,10 @@ test('workspace files, directory listings, binary base64 reads and turn change s
   const gateway = {
     invoke: async (r) => {
       seen.push(r)
-      if (r.method === 'readBytes') return { absolutePath: '/w/a.png', bytes: 3, eof: true, data: new Uint8Array([1, 2, 3]) }
+      if (r.method === 'readBytes') {
+        if (r.args.path === '/tmp/gone.png') throw new Error('no entry at "/tmp/gone.png"')
+        return { absolutePath: '/w/a.png', bytes: 3, eof: true, data: new Uint8Array([1, 2, 3]) }
+      }
       return { text: 'hi', lines: 1, eof: true }
     },
   }
@@ -111,6 +114,17 @@ test('workspace files, directory listings, binary base64 reads and turn change s
   assert.equal((await run({ method: 'workspaceFiles.list', args: { workspaceFileScopeId: S, path: '' } }, gateway, {})).ok, true)
   const bin = await run({ method: 'p2bot.file', args: { session: S, path: 'a.png' } }, gateway, {})
   assert.deepEqual(bin, { ok: true, value: { path: '/w/a.png', bytes: 3, eof: true, data: Buffer.from([1, 2, 3]).toString('base64') } })
+  // when a transient /tmp image was removed after read_image, p2bot.file falls back to the durable attachment object
+  const dshHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-'))
+  process.env.DSH_HOME = dshHome
+  const sha = 'a'.repeat(64)
+  fs.mkdirSync(path.join(dshHome, 'attachments', 'v1', 'objects', 'aa'), { recursive: true })
+  fs.writeFileSync(path.join(dshHome, 'attachments', 'v1', 'objects', 'aa', sha), Buffer.from([137, 80, 78, 71]))
+  const fallback = await run({ method: 'p2bot.file', args: { session: S, path: '/tmp/gone.png', sha256: sha } }, gateway, {})
+  assert.deepEqual(fallback, { ok: true, value: { path: '/tmp/gone.png', bytes: 4, eof: true, data: Buffer.from([137, 80, 78, 71]).toString('base64') } })
+  // passing wc as the 5th argument to run() must not overwrite promptWith's file-fetcher default parameter
+  const promptRes = await run({ method: 'p2bot.prompt', args: { request: { sessionId: S, content: [{ type: 'text', text: 'hi' }] }, files: [] } }, gateway, {}, undefined, wc)
+  assert.equal(promptRes.ok, true)
   const sums = await run({ method: 'p2bot.changes', args: { session: S, seqs: [10, 20] } }, gateway, {}, undefined, wc)
   assert.deepEqual(sums.value, { 10: { turn: 1, files: [{ path: 'a.py', display: 'a.py', added: 2, deleted: 1 }], total: 1, added: 2, deleted: 1 } })
   const d = await run({ method: 'p2bot.changes', args: { session: S, seq: 10, index: 0 } }, gateway, {}, undefined, wc)

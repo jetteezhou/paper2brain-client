@@ -112,9 +112,10 @@ async function fetchFile(id) {
  */
 export async function promptWith({ request, files = [] } = {}, gateway, peer, signal, get = fetchFile) {
   if (!SESSION.test(request?.sessionId || '')) return { ok: false, error: 'bad session' }
+  const read = typeof get === 'function' ? get : fetchFile
   const content = [...(request.content || [])]
   for (const f of files.slice(0, 10)) {
-    const data = (await get(f.id)).toString('base64')
+    const data = (await read(f.id)).toString('base64')
     if (IMAGE.test(f.mime || '')) content.push({ type: 'image', mediaType: f.mime, data, name: f.name })
     else {
       const got = await gateway.invoke({ namespace: 'fileUploads', method: 'upload', args: { agentId: request.sessionId, request: { data, name: f.name } }, signal, peer })
@@ -142,12 +143,28 @@ export async function permission({ session, preset } = {}, gateway, peer, signal
 }
 
 /** A binary file from this session's workspace (an image, a PDF, a download): workspaceFiles.readBytes returns a Uint8Array,
- * which JSON.stringify would turn into {"0":…}; here it goes out as base64. */
-export async function file({ session, path: target, offset, length } = {}, gateway, peer, signal) {
-  if (!SESSION.test(session || '') || !target) return { ok: false, error: 'bad session or path' }
+ * which JSON.stringify would turn into {"0":…}; here it goes out as base64. If a transient image was deleted after read_image,
+ * fall back to DeepSeek Harness's durable attachment object (~/.dsh/attachments/v1/objects/<xx>/<sha256>). */
+export async function file({ session, path: target, sha256, offset, length } = {}, gateway, peer, signal) {
+  if (!SESSION.test(session || '') || (!target && !/^[0-9a-f]{64}$/.test(sha256 || ''))) return { ok: false, error: 'bad session or path' }
   const options = length ? { range: { offset: offset || 0, length } } : {}
-  const got = await gateway.invoke({ namespace: 'workspaceFiles', method: 'readBytes', args: { workspaceFileScopeId: session, path: target, options }, signal, peer })
-  return { ok: true, value: { path: got.absolutePath, bytes: got.bytes ?? got.data.byteLength, eof: got.eof, data: Buffer.from(got.data).toString('base64') } }
+  try {
+    if (!target) throw new Error('attachment only')
+    const got = await gateway.invoke({ namespace: 'workspaceFiles', method: 'readBytes', args: { workspaceFileScopeId: session, path: target, options }, signal, peer })
+    return { ok: true, value: { path: got.absolutePath, bytes: got.bytes ?? got.data.byteLength, eof: got.eof, data: Buffer.from(got.data).toString('base64') } }
+  } catch (e) {
+    if (/^[0-9a-f]{64}$/.test(sha256 || '')) {
+      const home = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'attachments', 'v1')
+      const obj = [path.join(home, 'objects', sha256.slice(0, 2), sha256), path.join(home, 'file-objects', sha256.slice(0, 2), sha256)].find((p) => fs.existsSync(p))
+      if (obj) {
+        const raw = fs.readFileSync(obj)
+        const start = offset || 0
+        const slice = length ? raw.subarray(start, start + length) : raw
+        return { ok: true, value: { path: target || sha256, bytes: raw.byteLength, eof: !length || start + slice.byteLength >= raw.byteLength, data: slice.toString('base64') } }
+      }
+    }
+    throw e
+  }
 }
 
 /** The files each turn changed (from the host's workspaceChanges service, while the session is in memory), or one file's diff. */
