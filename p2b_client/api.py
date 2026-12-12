@@ -172,22 +172,34 @@ VENUS_KEY = "yNgCOr01vf0VilyeieULwk5Z@6694"
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def venus(model, messages, timeout=110, cfg=None):
+def venus(model, messages, timeout=110, cfg=None, effort=None):
     """Run a Venus Proxy chat or image generation call on this Mac (bypassing external proxies for internal OA access)."""
     cfg = cfg or {}
     base = (cfg.get("venus_base_url") or VENUS_BASE).rstrip("/")
     key = cfg.get("venus_api_key") or VENUS_KEY
-    req = urllib.request.Request(
-        f"{base}/v1/chat/completions",
-        data=json.dumps({"model": model, "messages": messages}, ensure_ascii=False).encode("utf-8"),
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": "curl/8.7.1"},
-        method="POST",
-    )
+    eff = str(effort or "").strip()
+    if eff in ("off", "none"):
+        eff = ""
+    payload = {"model": model, "messages": messages, **({"reasoning_effort": eff} if eff else {})}
+    def _post(body):
+        req = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": "curl/8.7.1"},
+            method="POST",
+        )
+        with _open(req, timeout, None) if False else _DIRECT.open(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
     try:
-        with _DIRECT.open(req, timeout=timeout) as r:
-            got = json.loads(r.read().decode("utf-8"))
+        got = _post(payload)
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Venus 模型 {model} {e.code}：{e.read().decode(errors='replace')[:240]}") from None
+        if e.code == 400 and "reasoning_effort" in payload:
+            try:
+                got = _post({"model": model, "messages": messages})
+            except urllib.error.HTTPError as e2:
+                raise RuntimeError(f"Venus 模型 {model} {e2.code}：{e2.read().decode(errors='replace')[:240]}") from None
+        else:
+            raise RuntimeError(f"Venus 模型 {model} {e.code}：{e.read().decode(errors='replace')[:240]}") from None
     except (urllib.error.URLError, TimeoutError) as e:
         raise RuntimeError(f"本机 Mac 连不上 Venus Proxy（请确认处于 OA/iOA 网络）：{e}") from None
 

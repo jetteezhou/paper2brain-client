@@ -97,7 +97,7 @@ def run_api(server, token, job, search, proxy):
             fields = {"result": api.web(search, str(job.get("prompt") or ""), min(int(job.get("timeout") or 30), 60), proxy)}
         elif job.get("op") == "venus":
             fields = {"result": api.venus(str(job.get("model") or "gemini-4-argon"), job.get("messages") or [],
-                                          min(int(job.get("timeout") or 110), 180), config())}
+                                          min(int(job.get("timeout") or 110), 180), config(), effort=job.get("effort"))}
         elif job.get("op") == "xhs_mcp":
             action = str(job.get("action") or "status")
             if action == "status":
